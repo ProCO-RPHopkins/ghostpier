@@ -1,0 +1,59 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  project:
+    name: Project checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Check whitespace
+        run: git diff --check HEAD^ HEAD
+      - name: Check documentation, links and repository hygiene
+        shell: bash
+        run: |
+          python3 -I - <<'PY'
+          from pathlib import Path
+          import re
+          import subprocess
+
+          tracked = subprocess.check_output(["git", "ls-files", "-z"])
+          files = set(tracked.decode().split("\0")[:-1])
+          required = {"README.md", "LICENSE", "CONTRIBUTING.md", "SECURITY.md", "ROADMAP.md"}
+          errors = []
+          for name in sorted(required):
+              if name not in files or not Path(name).is_file() or not Path(name).stat().st_size:
+                  errors.append(f"Missing or empty file: {name}")
+          for name in sorted(files):
+              path = Path(name)
+              if path.is_symlink():
+                  errors.append("Unexpected symbolic link")
+                  continue
+              env_file = path.name == ".env" or (path.name.startswith(".env.") and path.name != ".env.example")
+              if env_file or path.suffix.lower() in {".key", ".pem", ".sqlite", ".sqlite3"}:
+                  errors.append("Local configuration, key or database file is tracked")
+              if path.suffix.lower() != ".md":
+                  continue
+              doc = path.read_text(encoding="utf-8")
+              for target in re.findall(r'\]\(([^)\s]+)\)', doc):
+                  if target.startswith(("https://", "http://", "#", "mailto:")):
+                      continue
+                  linked = (path.parent / target.partition("#")[0]).resolve()
+                  if not linked.is_relative_to(Path.cwd()) or str(linked.relative_to(Path.cwd())) not in files:
+                      errors.append(f"Invalid local link in {name}")
+          if errors:
+              raise SystemExit("\n".join(errors))
+          print("Project checks passed")
+          PY
